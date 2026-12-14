@@ -215,3 +215,84 @@ async def test_health_commit_follows_the_last_successful_check(monkeypatch):
     with pytest.raises(ValueError):
         await index.refresh()
     assert index.commit == "bbb"
+
+
+SECOND_PAGE = PAGE.replace("id: weather", "id: campfire").replace("route: /gimmicks/weather", "route: /gimmicks/campfire").replace(
+    "It shows the weather.", "It shows a campfire video."
+)
+
+
+class TwoVersions:
+    """A knowledge base whose second version adds a page"""
+
+    commit = "abc"
+
+    def __init__(self):
+        self.files = {"ai-chat-knowledge-base/weather.md": PAGE.encode()}
+
+    def describe(self):
+        return "test"
+
+    async def list_files(self):
+        return {path: str(hash(content)) for path, content in self.files.items()}
+
+    async def read(self, path):
+        return self.files[path]
+
+
+def index_with_fake_embeddings(monkeypatch, tmp_path):
+    from app.rag import index as index_module
+
+    monkeypatch.setattr(index_module, "CACHE_FILE", tmp_path / "embeddings.json")
+    index = index_module.KnowledgeIndex("../aznw-routes")
+    index.source = TwoVersions()
+    index.cache = {}
+    return index_module, index
+
+
+async def test_failing_embeddings_keep_the_cached_chunks(monkeypatch, tmp_path):
+    """Like a used up Workers AI allocation after a restart: the knowledge base must not end up empty."""
+    import pytest
+
+    index_module, index = index_with_fake_embeddings(monkeypatch, tmp_path)
+
+    async def working(texts):
+        return [[1.0, 0.0] for _ in texts]
+
+    async def failing(texts):
+        raise RuntimeError("4006: daily free allocation used up")
+
+    monkeypatch.setattr(index_module, "embed", working)
+    await index.refresh()
+    old_chunks = len(index.chunks)
+
+    index.source.files["ai-chat-knowledge-base/campfire.md"] = SECOND_PAGE.encode()
+    monkeypatch.setattr(index_module, "embed", failing)
+    with pytest.raises(RuntimeError, match="not embedded"):
+        await index.refresh()
+    # The new page is known, the chunks with cached embeddings stay searchable
+    assert {p.id for p in index.pages} == {"weather", "campfire"}
+    assert len(index.chunks) == old_chunks == len(index.vectors)
+
+    # Versions not stored: the next check embeds the new chunks
+    monkeypatch.setattr(index_module, "embed", working)
+    assert await index.refresh()
+    assert len(index.chunks) > old_chunks
+
+
+async def test_search_falls_back_to_keywords_without_embeddings(monkeypatch, tmp_path):
+    index_module, index = index_with_fake_embeddings(monkeypatch, tmp_path)
+    index.source.files["ai-chat-knowledge-base/campfire.md"] = SECOND_PAGE.encode()
+
+    async def working(texts):
+        return [[1.0, 0.0] for _ in texts]
+
+    async def failing(texts):
+        raise RuntimeError("worker down")
+
+    monkeypatch.setattr(index_module, "embed", working)
+    await index.refresh()
+    monkeypatch.setattr(index_module, "embed", failing)
+    [best] = await index.search("Is there a campfire video?", 1)
+    assert "campfire video" in best.text
+    assert await index.search("xyzzy", 3) == []

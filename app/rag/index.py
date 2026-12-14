@@ -6,12 +6,17 @@ change of one file only embeds the chunks that are new.
 
 Embeddings come from the Cloudflare worker of benjamin-milcic.dev (POST /embed, @cf/baai/bge-m3): multilingual, so
 a Croatian question also finds the English text.
+
+When the worker fails (e.g. the daily free Workers AI allocation is used up), the chat keeps working: chunks whose
+embeddings are cached stay in the index, and questions are matched by keywords until the worker answers again.
 """
 
 import asyncio
 import json
 import logging
 import math
+import re
+from collections import Counter
 
 import httpx
 
@@ -44,6 +49,27 @@ async def embed(texts: list[str]) -> list[list[float]]:
 def normalize(vector: list[float]) -> list[float]:
     length = math.sqrt(sum(v * v for v in vector)) or 1.0
     return [v / length for v in vector]
+
+
+WORD = re.compile(r"\w{3,}")
+
+
+def words(text: str) -> list[str]:
+    return WORD.findall(text.lower())
+
+
+def keyword_search(chunks: list[Chunk], query: str, k: int) -> list[Chunk]:
+    """Fallback without embeddings: chunks ranked by the query words they contain, rare words weighing more (idf).
+
+    Only words of the question's language match, so it is weaker than the embedding search – but much better than
+    no knowledge at all.
+    """
+    counts = [Counter(words(f"{c.title} {c.text}")) for c in chunks]
+    terms = set(words(query))
+    idf = {t: math.log(1 + len(chunks) / (1 + sum(1 for c in counts if t in c))) for t in terms}
+    scores = [sum(idf[t] * (1 + math.log(c[t])) for t in terms if t in c) for c in counts]
+    best = sorted((i for i, s in enumerate(scores) if s > 0), key=scores.__getitem__, reverse=True)[:k]
+    return [chunks[i] for i in best]
 
 
 class KnowledgeIndex:
@@ -91,14 +117,26 @@ class KnowledgeIndex:
             raise ValueError(f"{len(files)} files found, but no page with frontmatter in {self.source.describe()}")
 
         missing = [c for c in chunks if c.key not in self.cache]
+        embed_error: Exception | None = None
         if missing:
-            for chunk, vector in zip(missing, await embed([c.text for c in missing])):
-                self.cache[chunk.key] = vector
+            try:
+                for chunk, vector in zip(missing, await embed([c.text for c in missing])):
+                    self.cache[chunk.key] = vector
+            except Exception as err:
+                embed_error = err
         self.save_cache({c.key for c in chunks})
 
-        self.files, self.versions = files, versions
-        self.pages, self.chunks = pages, chunks
-        self.vectors = [self.cache[c.key] for c in chunks]
+        # Without the new embeddings the index still gets the new pages and every chunk with a cached embedding –
+        # after a restart that is nearly everything, instead of an empty knowledge base.
+        usable = [c for c in chunks if c.key in self.cache]
+        self.files, self.pages = files, pages
+        self.chunks, self.vectors = usable, [self.cache[c.key] for c in usable]
+        if embed_error:
+            # Versions not stored, so the next check embeds the missing chunks; the error shows in /health
+            raise RuntimeError(
+                f"{len(chunks) - len(usable)} of {len(chunks)} chunks not embedded: {embed_error}"
+            ) from embed_error
+        self.versions = versions
         self.commit = self.source.commit
         logger.info("Knowledge base %s: %d pages, %d chunks (%d embedded)", self.source.describe(), len(pages), len(chunks), len(missing))
         return True
@@ -122,7 +160,11 @@ class KnowledgeIndex:
     async def search(self, query: str, k: int) -> list[Chunk]:
         if not self.chunks or not query.strip():
             return []
-        [vector] = await embed([query])
+        try:
+            [vector] = await embed([query])
+        except Exception as err:
+            logger.warning("Embedding the query failed, keyword search instead: %s", err)
+            return keyword_search(self.chunks, query, k)
         scores = [sum(a * b for a, b in zip(vector, v)) for v in self.vectors]
         best = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:k]
         return [self.chunks[i] for i in best]
